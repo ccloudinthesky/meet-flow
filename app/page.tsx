@@ -103,10 +103,11 @@ function ScheduleGrid({
 }) {
   const [drag, setDrag] = useState<DragState | null>(null);
   const dragging = useRef(false);
+  const pointerIdRef = useRef<number | null>(null);
 
-  // Commit the selection when mouse is released anywhere
+  // Commit the selection when pointer is released anywhere
   useEffect(() => {
-    function handleMouseUp() {
+    function commit() {
       if (!dragging.current || !drag) return;
       const d0 = Math.min(drag.startDay, drag.curDay);
       const d1 = Math.max(drag.startDay, drag.curDay);
@@ -118,10 +119,46 @@ function ScheduleGrid({
           selected.push(slot(d, HOURS[hi]));
       onBatchToggle?.(selected, drag.filling);
       dragging.current = false;
+      pointerIdRef.current = null;
       setDrag(null);
     }
-    document.addEventListener("mouseup", handleMouseUp);
-    return () => document.removeEventListener("mouseup", handleMouseUp);
+    function handlePointerUp(e: PointerEvent) {
+      if (pointerIdRef.current === null) return;
+      if (e.pointerId !== pointerIdRef.current) return;
+      commit();
+    }
+    function handlePointerCancel(e: PointerEvent) {
+      if (pointerIdRef.current === null) return;
+      if (e.pointerId !== pointerIdRef.current) return;
+      commit();
+    }
+    function handlePointerMove(e: PointerEvent) {
+      if (!dragging.current) return;
+      if (pointerIdRef.current === null) return;
+      if (e.pointerId !== pointerIdRef.current) return;
+
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const cell = el?.closest?.("[data-grid-cell='1']") as
+        | HTMLElement
+        | null;
+      if (!cell) return;
+
+      const day = Number(cell.dataset.day);
+      const hourIdx = Number(cell.dataset.hourIdx);
+      if (!Number.isFinite(day) || !Number.isFinite(hourIdx)) return;
+
+      setDrag((prev) =>
+        prev ? { ...prev, curDay: day, curHourIdx: hourIdx } : prev
+      );
+    }
+    document.addEventListener("pointerup", handlePointerUp);
+    document.addEventListener("pointercancel", handlePointerCancel);
+    document.addEventListener("pointermove", handlePointerMove);
+    return () => {
+      document.removeEventListener("pointerup", handlePointerUp);
+      document.removeEventListener("pointercancel", handlePointerCancel);
+      document.removeEventListener("pointermove", handlePointerMove);
+    };
   }, [drag, onBatchToggle]);
 
   function inDragRect(d: number, hi: number): boolean {
@@ -175,10 +212,19 @@ function ScheduleGrid({
                   <td key={d} className="p-0.5">
                     <div
                       className={`h-8 rounded border transition-colors ${cellClass} ${onBatchToggle ? "cursor-pointer" : "cursor-default"}`}
-                      onMouseDown={(e) => {
+                      data-grid-cell="1"
+                      data-day={d}
+                      data-hour-idx={hi}
+                      style={{ touchAction: "none" }}
+                      onPointerDown={(e) => {
                         if (!onBatchToggle) return;
+                        if (e.button !== 0) return;
                         e.preventDefault();
+                        (e.currentTarget as HTMLDivElement).setPointerCapture(
+                          e.pointerId
+                        );
                         dragging.current = true;
+                        pointerIdRef.current = e.pointerId;
                         setDrag({
                           startDay: d,
                           startHourIdx: hi,
@@ -186,12 +232,6 @@ function ScheduleGrid({
                           curHourIdx: hi,
                           filling: !active,
                         });
-                      }}
-                      onMouseOver={() => {
-                        if (!dragging.current) return;
-                        setDrag((prev) =>
-                          prev ? { ...prev, curDay: d, curHourIdx: hi } : prev
-                        );
                       }}
                     />
                   </td>
@@ -220,17 +260,126 @@ function Legend({ items }: { items: { color: string; label: string }[] }) {
   );
 }
 
+// ─── Relation Grid (read-only) ─────────────────────────────────────────────
+// 顯示「重疊程度」：以「目前已複選成員中，同時空閒的人數」決定顏色深淺。
+// 另外在滑鼠移到格子上時，透過 `title` 顯示「誰可用 / 誰不可用」。
+function RelationGrid({ selected }: { selected: Member[] }) {
+  const maxCount = selected.length;
+  const [tooltip, setTooltip] = useState<{
+    x: number;
+    y: number;
+    text: string;
+  } | null>(null);
+
+  function opacityForCount(count: number) {
+    // count: 0..maxCount
+    if (count <= 0) return 0;
+    if (maxCount <= 1) return 1;
+    // count=1 -> 0.25, count=max -> 1
+    const t = (count - 1) / (maxCount - 1);
+    return 0.25 + 0.75 * t;
+  }
+
+  return (
+    <div className="overflow-x-auto select-none">
+      <table className="w-full text-sm border-collapse">
+        <thead>
+          <tr>
+            <th className="w-14" />
+            {DAYS.map((d) => (
+              <th key={d} className="p-2 text-center font-medium text-sm">
+                {d}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {HOURS.map((h) => (
+            <tr key={h}>
+              <td className="text-right pr-3 text-muted-foreground text-xs py-0.5 whitespace-nowrap">
+                {h}:00
+              </td>
+              {DAYS.map((_, d) => {
+                const s = slot(d, h);
+
+                const availableNames = selected
+                  .filter((m) => m.availability.includes(s))
+                  .map((m) => m.name);
+                const unavailableNames = selected
+                  .filter((m) => !m.availability.includes(s))
+                  .map((m) => m.name);
+
+                const count = availableNames.length;
+                const opacity = opacityForCount(count);
+
+                const cellClass =
+                  count === 0
+                    ? "bg-muted border-border hover:bg-muted/60"
+                    : "bg-primary border-primary";
+
+                const title =
+                  selected.length === 0
+                    ? null
+                    : count === 0
+                      ? null
+                      : `O：${availableNames.join("、")}\nX：${
+                          unavailableNames.length ? unavailableNames.join("、") : ""
+                        }`;
+
+                return (
+                  <td key={d} className="p-0.5">
+                    <div
+                      className={`h-8 rounded border transition-colors ${cellClass}`}
+                      style={count === 0 ? undefined : { opacity }}
+                      onPointerMove={(e) => {
+                        if (!title) return;
+                        // 讓 tooltip 跟著滑鼠一點點偏移
+                        setTooltip({
+                          x: e.clientX + 12,
+                          y: e.clientY + 12,
+                          text: title,
+                        });
+                      }}
+                      onPointerEnter={(e) => {
+                        if (!title) return;
+                        setTooltip({
+                          x: e.clientX + 12,
+                          y: e.clientY + 12,
+                          text: title,
+                        });
+                      }}
+                      onPointerLeave={() => setTooltip(null)}
+                    />
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {tooltip && (
+        <div
+          className="fixed z-50 pointer-events-none whitespace-pre-line rounded-md border bg-background/95 px-3 py-2 text-xs shadow-lg"
+          style={{ left: tooltip.x, top: tooltip.y }}
+        >
+          {tooltip.text}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ─── Main App ─────────────────────────────────────────────────────────────────
 
 export default function MeetFlow() {
   const [members, setMembers] = useState<Member[]>(INITIAL_MEMBERS);
   const [newName, setNewName] = useState("");
   const [open, setOpen] = useState(false);
-  const [viewId, setViewId] = useState("xiao-liang");
+  // 「查看成員」：允許複選任意成員（包含我）
+  const [selectedIds, setSelectedIds] = useState<string[]>(["me"]);
 
   const me = members.find((m) => m.id === "me")!;
-  const others = members.filter((m) => m.id !== "me");
-  const viewing = members.find((m) => m.id === viewId) ?? others[0];
+  const selectedMembers = members.filter((m) => selectedIds.includes(m.id));
 
   const commonSlots = DAYS.flatMap((_, d) =>
     HOURS.filter((h) =>
@@ -396,59 +545,85 @@ export default function MeetFlow() {
             <div className="mb-5">
               <h2 className="text-base font-semibold">查看成員時間表</h2>
               <p className="text-sm text-muted-foreground mt-0.5">
-                選擇成員來查看他們的空閒時段
+                複選成員查看重疊程度；滑鼠移到格子可看到「可用/不可用」成員
               </p>
             </div>
 
-            {others.length === 0 ? (
-              <p className="text-muted-foreground text-sm py-12 text-center">
-                尚無其他成員，請先在「成員」頁加入
-              </p>
-            ) : (
-              <>
-                <div className="flex flex-wrap gap-2 mb-5">
-                  {others.map((m) => (
-                    <Button
-                      key={m.id}
-                      variant={viewing?.id === m.id ? "default" : "outline"}
-                      size="sm"
-                      onClick={() => setViewId(m.id)}
-                    >
-                      {m.name}
-                    </Button>
-                  ))}
-                </div>
+            <div className="flex flex-wrap gap-2 mb-5">
+              {members.map((m) => {
+                const isSelected = selectedIds.includes(m.id);
 
-                {viewing && (
-                  <Card>
-                    <CardHeader className="pb-3">
-                      <CardTitle className="flex items-center gap-2 text-base font-semibold">
-                        <Avatar className="w-7 h-7">
-                          <AvatarFallback
-                            className={`${viewing.color} text-white text-xs font-semibold`}
-                          >
-                            {viewing.name[0]}
-                          </AvatarFallback>
-                        </Avatar>
-                        {viewing.name} 的時間表
-                      </CardTitle>
-                    </CardHeader>
-                    <CardContent>
-                      <Legend
-                        items={[
-                          { color: "bg-primary", label: "空閒" },
-                          {
-                            color: "bg-muted border border-border",
-                            label: "忙碌",
-                          },
-                        ]}
-                      />
-                      <ScheduleGrid availability={viewing.availability} />
-                    </CardContent>
-                  </Card>
+                return (
+                  <Button
+                    key={m.id}
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setSelectedIds((prev) =>
+                        prev.includes(m.id)
+                          ? prev.filter((x) => x !== m.id)
+                          : [...prev, m.id]
+                      );
+                    }}
+                    className={
+                      isSelected
+                        ? `${m.color} text-white border-transparent hover:bg-inherit`
+                        : ""
+                    }
+                  >
+                    {m.id === "me" ? "我" : m.name}
+                  </Button>
+                );
+              })}
+            </div>
+
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-base font-semibold">
+                  <Avatar className="w-7 h-7">
+                    <AvatarFallback
+                      className={`${(selectedMembers[0]?.id === "me"
+                        ? me.color
+                        : selectedMembers[0]?.color) ?? me.color} text-white text-xs font-semibold`}
+                    >
+                      {selectedMembers[0]?.id === "me"
+                        ? me.name[0]
+                        : selectedMembers[0]?.name?.[0] ?? me.name[0]}
+                    </AvatarFallback>
+                  </Avatar>
+                  {selectedMembers.length === 0
+                    ? "空的時間表"
+                    : selectedMembers.length === 1
+                      ? selectedMembers[0].id === "me"
+                        ? "我的時間表"
+                        : `${selectedMembers[0].name} 的時間表`
+                      : `重疊程度：${selectedMembers
+                          .map((x) => (x.id === "me" ? "我" : x.name))
+                          .join("、")}`}
+                </CardTitle>
+              </CardHeader>
+
+              <CardContent>
+                {selectedMembers.length === 0 ? (
+                  <>
+                    <ScheduleGrid availability={[]} />
+                  </>
+                ) : (
+                  <>
+                    <Legend
+                      items={[
+                        { color: "bg-primary", label: "空閒" },
+                        {
+                          color: "bg-muted border border-border",
+                          label: "忙碌",
+                        },
+                      ]}
+                    />
+                    <RelationGrid selected={selectedMembers} />
+                  </>
                 )}
-              </>
-            )}
+              </CardContent>
+            </Card>
           </TabsContent>
 
           {/* ── Tab 4: Common Availability ── */}
